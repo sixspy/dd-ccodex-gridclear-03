@@ -1,0 +1,19 @@
+{
+  "incident_id": "gc_f03",
+  "title": "时段P-1400闸开仍跑正式出清",
+  "trade_date": "2026-11-30",
+  "period_code": "P-1400",
+  "staged_sources": {
+    "gate_states": "closed",
+    "delivery_periods.gate_state": "open"
+  },
+  "symptom": "出清看板闸态栏显示已关闸，边际价却来自一次正式出清跑次；正式跑次与关闸戳并非同批对齐。",
+  "expected_after_fix": {
+    "effective_gate": "open",
+    "gate_conflict": true,
+    "formal_runs_delta": 0,
+    "reject_audit_action": "正式出清拒写",
+    "rollback_trace_required": true
+  },
+  "fixture_sql": "fixtures/incidents/gc_f03_staged.sql"
+}

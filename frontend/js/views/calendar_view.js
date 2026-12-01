@@ -8,7 +8,7 @@ export const calendarView = `
       <strong>{{ p.period_code }}</strong>
       <span>{{ p.hour_start }}–{{ p.hour_end }}</span>
       <span class="demand">{{ p.demand_mwh }} MWh</span>
-      <span class="gate" :class="p.gate_state">{{ p.gate_state }}</span>
+      <span class="gate" :class="p.gate_conflict ? 'conflict' : p.gate_state" :data-gate-conflict="p.gate_conflict">{{ p.gate_conflict ? '闸态冲突' : (p.gate_state === 'closed' ? '已关闸' : '开放') }}</span>
     </div>
   </div>
 </section>`;

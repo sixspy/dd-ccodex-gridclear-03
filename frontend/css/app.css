@@ -594,3 +594,35 @@ select {
 .compact th {
   padding: 0.4rem 0.5rem;
 }
+/* 闸徽：open / closed / conflict 三态；冲突显式警示，不得当绿灯 */
+.gate-badge {
+  border: 1px solid var(--border);
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+}
+.gate-badge.open {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.gate-badge.closed {
+  color: var(--accent);
+  border-color: var(--accent-dim);
+}
+.gate-badge.conflict {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: rgba(255, 107, 107, 0.1);
+}
+.period-chip .gate.conflict {
+  color: var(--danger);
+}
+/* 审计：正式出清拒写与回滚痕 */
+.audit-feed .audit-reject {
+  border-left: 3px solid var(--danger);
+  padding-left: 0.6rem;
+}
+.audit-detail {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}

@@ -1,7 +1,13 @@
+import { gateBadge } from "../gate_status.js";
+
 export const bidCurvesView = `
 <section class="view bid-curves" v-if="tab===1">
   <header class="view-head"><h2>申报曲线</h2><p class="muted">机组分段报价与量价叠加</p></header>
-  <select v-model.number="selectedPeriod" @change="loadBids"><option v-for="p in periods" :key="p.id" :value="p.id">{{p.period_code}}</option></select>
+  <div class="toolbar">
+    <select v-model.number="selectedPeriod" @change="onPeriodChange"><option v-for="p in periods" :key="p.id" :value="p.id">{{p.period_code}}</option></select>
+    <span class="pill gate-badge" :class="bidGate.tone" :data-gate="bidGate.state">{{ bidGate.label }}</span>
+    <span class="hint" v-if="bidGate.tone==='conflict'">闸态两源不一致，正式出清已冻结，请先复核</span>
+  </div>
   <div class="bid-grid">
     <article v-for="g in bidGroups" :key="g.unit" class="bid-card">
       <h3>{{ g.unit }} <span class="fuel">{{ g.fuel }}</span></h3>
@@ -23,6 +29,6 @@ export const bidCurvesView = `
     <input v-model.number="bidForm.segment_no" type="number" min="1"/>
     <input v-model.number="bidForm.price_yuan_mwh" type="number" step="0.01"/>
     <input v-model.number="bidForm.quantity_mwh" type="number" step="0.01"/>
-    <button class="btn">提交</button>
+    <button class="btn" :disabled="bidGate.state==='closed'">提交</button>
   </form>
 </section>`;

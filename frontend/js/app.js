@@ -1,4 +1,5 @@
 import { createApi } from "./api.js";
+import { gateBadge } from "./gate_status.js";
 import { clearingBoardView } from "./views/clearing_board.js";
 import { bidCurvesView } from "./views/bid_curves.js";
 import { settlementLedgerView } from "./views/settlement_ledger.js";
@@ -94,6 +95,8 @@ createApp({
     const board = ref(null);
     const clearingRuns = ref([]);
     const bids = ref([]);
+    const bidGateState = ref("open");
+    const bidGateConflict = ref(false);
     const ledger = ref([]);
     const congestionRows = ref([]);
     const imbalanceRows = ref([]);
@@ -108,19 +111,27 @@ createApp({
       price_yuan_mwh: 330,
       quantity_mwh: 40,
     });
-    const imbForm = ref({ period_id: 0, assessed_mwh: 5, penalty_yuan: 1200 });
+    const imbForm = ref({
+      period_id: 0,
+      assessed_mwh: 5,
+      penalty_yuan: 1200,
+    });
 
     const canDispatch = computed(() => role.value === "dispatcher");
     const canTrade = computed(() => role.value === "trader" || role.value === "dispatcher");
+
+    const boardGate = computed(() => gateBadge(board.value || {}));
+    const bidGate = computed(() => gateBadge({ gate_state: bidGateState.value, gate_conflict: bidGateConflict.value }));
 
     const boardKpis = computed(() => {
       if (!board.value) return [];
       const snap = board.value.latest_snapshot;
       return [
-        { label: "申报闸", value: board.value.gate_state === "closed" ? "已关闸" : "开放" },
+        { label: "申报闸", value: boardGate.value.label },
         { label: "边际电价", value: snap ? snap.marginal_price : "—" },
         { label: "出清量 MWh", value: snap ? snap.total_cleared_mwh : "—" },
         { label: "快照状态", value: snap ? snap.snapshot_status : "无" },
+        { label: "正式跑次", value: board.value.formal_run_count },
         { label: "正式结算", value: board.value.formal_settlement_mwh + " MWh" },
         { label: "阻塞锁", value: board.value.congestion_locked ? "已锁定" : "未锁定" },
       ];
@@ -231,12 +242,20 @@ createApp({
       if (!selectedPeriod.value) return;
       board.value = await api.dashboard(selectedPeriod.value);
     }
+    async function onPeriodChange() {
+      // 看板与申报曲线同批刷新，两页闸徽不出现跨批错位
+      await Promise.all([loadPeriodBoard(), loadBids()]);
+    }
     async function loadRuns() {
       clearingRuns.value = (await api.runs()).items;
     }
     async function loadBids() {
       if (!selectedPeriod.value) return;
-      bids.value = (await api.bids(selectedPeriod.value)).items;
+      const data = await api.bids(selectedPeriod.value);
+      bids.value = data.items;
+      // 申报曲线页闸态取服务端两源同批复核结果，不在前端自造
+      bidGateState.value = data.gate_state || "open";
+      bidGateConflict.value = !!data.gate_conflict;
     }
     async function loadLedger() {
       ledger.value = (await api.ledger()).items;
@@ -335,6 +354,14 @@ createApp({
       const max = Math.max(...bids.value.map((b) => b.quantity_mwh), 1);
       return Math.min(100, (qty / max) * 100);
     }
+    function rollbackTrace(detail) {
+      try {
+        const d = JSON.parse(detail);
+        return `前 ${d.formal_runs_before} → 后 ${d.formal_runs_after}（${d.reason || "拒写"}）`;
+      } catch {
+        return detail;
+      }
+    }
     async function lockRow(pid) {
       try {
         await api.lockCongestion(pid, "前端触发锁定");
@@ -389,6 +416,8 @@ createApp({
       selectedPeriod,
       board,
       boardKpis,
+      boardGate,
+      bidGate,
       meritPolyline,
       clearingRuns,
       bids,
@@ -412,6 +441,7 @@ createApp({
       login,
       logout,
       loadPeriodBoard,
+      onPeriodChange,
       loadBids,
       doCloseGate,
       doFormalRun,
@@ -421,6 +451,7 @@ createApp({
       doPromote,
       submitBid,
       barWidth,
+      rollbackTrace,
       lockRow,
       assessFormal,
       tryScada,

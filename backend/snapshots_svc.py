@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from auth import AuthHeader, require_dispatcher
-from db import connect, now_iso, write_audit, write_history
+from db import connect, gate_snapshot, now_iso, write_audit, write_history
 
 router = APIRouter(tags=["snapshots"])
 
@@ -40,6 +40,10 @@ def seal_snapshot(snapshot_id: int, authorization: AuthHeader):
             raise HTTPException(409, "试算快照不可封存")
         if snap["snapshot_status"] == "sealed":
             raise HTTPException(409, "快照已封存")
+        gate = gate_snapshot(conn, snap["period_id"])
+        if gate["conflict"] or gate["state"] != "closed":
+            # 闸开或闸态两源冲突时不得封存正式快照，防“闸开边际价”顺升正式链
+            raise HTTPException(409, "申报闸未关或闸态冲突，禁止封存正式快照")
         conn.execute(
             """UPDATE clearing_snapshots SET snapshot_status='sealed', sealed_at=?, sealed_by=?
                WHERE id=?""",

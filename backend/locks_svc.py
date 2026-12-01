@@ -7,7 +7,14 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
 from auth import AuthHeader, require_dispatcher, require_user
-from db import connect, now_iso, write_audit
+from db import (
+    GATE_CLEAR_LOCK,
+    begin_immediate,
+    connect,
+    release_lock,
+    try_claim_lock,
+    write_audit,
+)
 
 router = APIRouter(tags=["locks"])
 
@@ -31,26 +38,26 @@ def list_locks(authorization: AuthHeader):
 def acquire(body: LockIn, authorization: AuthHeader):
     user = require_dispatcher(authorization)
     with connect() as conn:
-        busy = conn.execute(
-            "SELECT holder FROM row_locks WHERE lock_key=?", (body.lock_key,)
-        ).fetchone()
-        if busy and busy["holder"] != user:
+        # 「查—占」收进同一写事务，并发双抢只允许一路成
+        begin_immediate(conn)
+        if not try_claim_lock(conn, body.lock_key, user, body.ttl_seconds):
+            holder = conn.execute(
+                "SELECT holder FROM row_locks WHERE lock_key=?", (body.lock_key,)
+            ).fetchone()
             write_audit(
                 conn,
                 user,
-                "争用失败",
+                "闸锁争用",
                 body.lock_key,
-                {"holder": busy["holder"]},
+                {
+                    "holder": holder["holder"] if holder else None,
+                    "lock": body.lock_key,
+                    "formal_run_blocked": body.lock_key == GATE_CLEAR_LOCK
+                    or body.lock_key.startswith(GATE_CLEAR_LOCK + ":"),
+                },
             )
             conn.commit()
             raise HTTPException(409, "资源已被占用")
-        conn.execute(
-            """INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds)
-               VALUES (?,?,?,?)
-               ON CONFLICT(lock_key) DO UPDATE SET holder=excluded.holder,
-                 acquired_at=excluded.acquired_at, ttl_seconds=excluded.ttl_seconds""",
-            (body.lock_key, user, now_iso(), body.ttl_seconds),
-        )
         write_audit(conn, user, "获取锁", body.lock_key, {})
         conn.commit()
     return {"lock_key": body.lock_key, "holder": user}
@@ -60,14 +67,15 @@ def acquire(body: LockIn, authorization: AuthHeader):
 def release(body: LockIn, authorization: AuthHeader):
     user = require_dispatcher(authorization)
     with connect() as conn:
-        row = conn.execute(
-            "SELECT holder FROM row_locks WHERE lock_key=?", (body.lock_key,)
-        ).fetchone()
-        if not row:
+        begin_immediate(conn)
+        if not release_lock(conn, body.lock_key, user):
+            if conn.execute(
+                "SELECT 1 FROM row_locks WHERE lock_key=?", (body.lock_key,)
+            ).fetchone():
+                conn.rollback()
+                raise HTTPException(403, "非锁持有人不可释放")
+            conn.rollback()
             return {"released": False}
-        if row["holder"] != user:
-            raise HTTPException(403, "非锁持有人不可释放")
-        conn.execute("DELETE FROM row_locks WHERE lock_key=?", (body.lock_key,))
         write_audit(conn, user, "释放锁", body.lock_key, {})
         conn.commit()
     return {"released": True}

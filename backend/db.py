@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,26 @@ def now_iso() -> str:
     from datetime import datetime
 
     return datetime.now().isoformat(timespec="seconds")
+
+
+def begin_immediate(conn: sqlite3.Connection) -> None:
+    """开启写事务（RESERVED 锁），让「读—判—写」在并发下串行。"""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+@contextmanager
+def consistent_read(conn: sqlite3.Connection):
+    """把多条 SELECT 收进同一读事务：闸态与边际价须同批，不得跨批拼接。"""
+    started = False
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+        started = True
+    try:
+        yield conn
+    finally:
+        if started and conn.in_transaction:
+            conn.rollback()
 
 
 SCHEMA = """
@@ -127,6 +148,7 @@ CREATE TABLE IF NOT EXISTS clearing_runs(
   runner TEXT NOT NULL,
   created_at TEXT NOT NULL,
   payload_json TEXT NOT NULL,
+  gate_stamp TEXT,
   FOREIGN KEY(period_id) REFERENCES delivery_periods(id)
 );
 
@@ -388,12 +410,20 @@ def seed_gate_rows(conn: sqlite3.Connection) -> None:
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         seed_users(conn)
         seed_market(conn)
         seed_participants_and_units(conn)
         seed_bids(conn)
         seed_gate_rows(conn)
         conn.commit()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """轻量列迁移：旧库补 gate_stamp 列，保证出清跑次与闸态可对账。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(clearing_runs)")}
+    if "gate_stamp" not in cols:
+        conn.execute("ALTER TABLE clearing_runs ADD COLUMN gate_stamp TEXT")
 
 
 def dashboard_stats(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -433,11 +463,117 @@ def sealed_snapshot_for_period(conn: sqlite3.Connection, period_id: int) -> sqli
     ).fetchone()
 
 
-def gate_is_closed(conn: sqlite3.Connection, period_id: int) -> bool:
-    row = conn.execute(
-        "SELECT state FROM gate_states WHERE period_id=?", (period_id,)
+GATE_CLEAR_LOCK = "关闸出清互斥"
+
+
+def gate_lock_key(period_id: int) -> str:
+    """互斥位对外仍叫「关闸出清互斥」，内部按交割时段分键，免跨时段误锁。"""
+    return f"{GATE_CLEAR_LOCK}:{period_id}"
+
+
+def gate_snapshot(conn: sqlite3.Connection, period_id: int) -> dict[str, Any]:
+    """两源闸态同批复核：delivery_periods 与 gate_states 均须 closed 才算关闸。
+
+    任一侧单独 closed 即视为闸态冲突（conflict），有效闸态回落为 open，
+    避免单一来源把闸开染成已关假绿、也避免正式出清被单源放行。
+    """
+    per = conn.execute(
+        "SELECT gate_state FROM delivery_periods WHERE id=?", (period_id,)
     ).fetchone()
-    return bool(row and row["state"] == "closed")
+    row = conn.execute(
+        "SELECT state, closed_by, closed_at FROM gate_states WHERE period_id=?",
+        (period_id,),
+    ).fetchone()
+    per_state = (per["gate_state"] if per else "open") or "open"
+    # 缺 gate_states 行时按交割时段源推定，保持读取端点只读
+    gate_state = (row["state"] if row else per_state) or "open"
+    per_closed = per_state == "closed"
+    gate_closed = gate_state == "closed"
+    conflict = per_closed != gate_closed
+    closed = per_closed and gate_closed
+    return {
+        "state": "closed" if closed else "open",
+        "conflict": conflict,
+        "delivery_periods": per_state,
+        "gate_states": gate_state,
+        "closed_at": row["closed_at"] if (row and closed) else None,
+        "closed_by": row["closed_by"] if (row and closed) else None,
+    }
+
+
+def gate_stamp(conn: sqlite3.Connection, period_id: int) -> str | None:
+    """闸戳指纹：关闸人 + 关闸时刻，用于正式跑次与关闸同批对账。
+
+    只有两源同批复核确认关闸才给戳；冲突或开闸一律无戳，防闸开跑次带戳。
+    """
+    snap = gate_snapshot(conn, period_id)
+    if snap["state"] != "closed" or snap["conflict"] or not snap["closed_at"]:
+        return None
+    return f"{snap['closed_by'] or '?'}@{snap['closed_at']}"
+
+
+def gate_is_closed(conn: sqlite3.Connection, period_id: int) -> bool:
+    snap = gate_snapshot(conn, period_id)
+    return snap["state"] == "closed" and not snap["conflict"]
+
+
+def _lock_expired(row) -> bool:
+    from datetime import datetime, timedelta
+
+    if not row or not row["acquired_at"]:
+        return True
+    try:
+        acquired = datetime.fromisoformat(row["acquired_at"])
+    except ValueError:
+        return True
+    return datetime.now() > acquired + timedelta(seconds=int(row["ttl_seconds"] or 0))
+
+
+def try_claim_lock(
+    conn: sqlite3.Connection,
+    lock_key: str,
+    holder: str,
+    ttl_seconds: int = 300,
+    *,
+    exclusive: bool = False,
+) -> bool:
+    """在调用方已开启的事务内原子占锁；占不到返回 False，不抛异常。
+
+    调用方须先执行 BEGIN IMMEDIATE，使「查—占」在同一写事务内串行。
+    exclusive=True 时同一持有人也不可重入（正式出清位一次性占用）；
+    过期锁可被接管，避免互斥位永久卡死。
+    """
+    row = conn.execute(
+        "SELECT holder, acquired_at, ttl_seconds FROM row_locks WHERE lock_key=?",
+        (lock_key,),
+    ).fetchone()
+    if row and not _lock_expired(row) and (exclusive or row["holder"] != holder):
+        return False
+    conn.execute(
+        """INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds)
+           VALUES (?,?,?,?)
+           ON CONFLICT(lock_key) DO UPDATE SET holder=excluded.holder,
+             acquired_at=excluded.acquired_at, ttl_seconds=excluded.ttl_seconds""",
+        (lock_key, holder, now_iso(), ttl_seconds),
+    )
+    return True
+
+
+def release_lock(conn: sqlite3.Connection, lock_key: str, holder: str) -> bool:
+    row = conn.execute(
+        "SELECT holder FROM row_locks WHERE lock_key=?", (lock_key,)
+    ).fetchone()
+    if not row or row["holder"] != holder:
+        return False
+    conn.execute("DELETE FROM row_locks WHERE lock_key=?", (lock_key,))
+    return True
+
+
+def lock_holder(conn: sqlite3.Connection, lock_key: str) -> str | None:
+    row = conn.execute(
+        "SELECT holder FROM row_locks WHERE lock_key=?", (lock_key,)
+    ).fetchone()
+    return row["holder"] if row else None
 
 
 def congestion_is_locked(conn: sqlite3.Connection, period_id: int) -> bool:
